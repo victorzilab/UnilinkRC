@@ -90,9 +90,16 @@ bool plotChannelsEnabled = false;
 int menuIndex = 0;
 
 // ---------------------- ESP-NOW ----------------------
-// Estrutura enviada para o receptor. Vamos mantendo simples por enquanto.
+// Estrutura enviada para o receptor. Altamente modular e futura-prova.
+// Suporta versões de protocolo, contador de canais ativos, até 16 canais e bitmask de botões.
+#define PROTOCOL_VERSION 1
+#define MAX_PACKET_CHANNELS 16
+
 typedef struct {
-  uint16_t ch[NUM_CHANNELS];
+  uint8_t version;         // Versão do protocolo
+  uint8_t channel_count;   // Número de canais sendo transmitidos
+  uint16_t ch[MAX_PACKET_CHANNELS]; // Valores dos canais (geralmente mapeados de 0 a 2000)
+  uint32_t buttons;        // Bitmask para até 32 botões/chaves
 } radio_packet_t;
 
 radio_packet_t packet;
@@ -104,11 +111,11 @@ unsigned long lastSend = 0;
 const unsigned long SEND_INTERVAL_MS = 20; // ~50Hz
 
 // ---------------------- INTERRUPÇÃO DO ENCODER ----------------------
-// Versão simplificada, sem filtro/debounce, só para diagnóstico:
-// interrupção só em CLK, direção decidida lendo DT no momento da mudança.
-// Cada evento é gravado num buffer circular (seguro pra ISR, sem
-// Serial.print aqui dentro) para o loop() imprimir depois com calma.
-volatile uint8_t lastCLKState;
+// Versão robusta com debounce de software por tempo (micros) para filtrar
+// ruído e bounces de contatos mecânicos de forma confiável.
+volatile uint8_t lastCLKState = HIGH;
+volatile unsigned long lastEncoderTime = 0;
+const unsigned long ENCODER_DEBOUNCE_US = 3000; // 3ms de debounce
 
 #define ENC_LOG_SIZE 64
 struct EncLogEntry {
@@ -122,28 +129,38 @@ volatile uint8_t encLogTail = 0; // próxima posição de leitura (loop)
 
 void IRAM_ATTR handleEncoder() {
   uint8_t clkState = digitalRead(PIN_ENC_CLK);
-  int8_t dir = 0;
 
   if (clkState != lastCLKState) {
-    uint8_t dtState = digitalRead(PIN_ENC_DT);
-    if (dtState != clkState) {
-      encoderDelta++;
-      dir = 1;
-    } else {
-      encoderDelta--;
-      dir = -1;
-    }
-  }
-  lastCLKState = clkState;
+    unsigned long now = micros();
+    if (now - lastEncoderTime >= ENCODER_DEBOUNCE_US) {
+      int8_t dir = 0;
+      uint8_t dtState = digitalRead(PIN_ENC_DT);
 
-  // grava no log circular; se estiver cheio, sobrescreve o mais antigo
-  uint8_t nextHead = (encLogHead + 1) % ENC_LOG_SIZE;
-  encLog[encLogHead].clk = clkState;
-  encLog[encLogHead].dt = digitalRead(PIN_ENC_DT);
-  encLog[encLogHead].dir = dir;
-  encLogHead = nextHead;
-  if (encLogHead == encLogTail) {
-    encLogTail = (encLogTail + 1) % ENC_LOG_SIZE;
+      // Apenas no flanco de descida (falling edge) do CLK para garantir
+      // exatamente 1 pulso (passo) por clique físico do encoder
+      if (clkState == LOW) {
+        if (dtState == HIGH) {
+          encoderDelta++;
+          dir = 1;
+        } else {
+          encoderDelta--;
+          dir = -1;
+        }
+
+        lastEncoderTime = now;
+
+        // grava no log circular apenas eventos válidos filtrados
+        uint8_t nextHead = (encLogHead + 1) % ENC_LOG_SIZE;
+        encLog[encLogHead].clk = clkState;
+        encLog[encLogHead].dt = dtState;
+        encLog[encLogHead].dir = dir;
+        encLogHead = nextHead;
+        if (encLogHead == encLogTail) {
+          encLogTail = (encLogTail + 1) % ENC_LOG_SIZE;
+        }
+      }
+    }
+    lastCLKState = clkState;
   }
 }
 
@@ -229,6 +246,11 @@ void setup() {
       Serial.println("Falha ao adicionar peer broadcast");
     }
   }
+
+  // Inicializa o pacote modular com valores padrões
+  memset(&packet, 0, sizeof(packet));
+  packet.version = PROTOCOL_VERSION;
+  packet.channel_count = NUM_CHANNELS;
 
   delay(500);
 }
@@ -432,10 +454,28 @@ void drawMenu() {
 
 // ---------------------- ENVIO ESP-NOW ----------------------
 void sendChannels() {
+  packet.version = PROTOCOL_VERSION;
+  packet.channel_count = NUM_CHANNELS;
   for (int i = 0; i < NUM_CHANNELS; i++) {
     packet.ch[i] = channelOut[i];
   }
+  // No futuro, outros canais e bitmask de botões serão populados aqui.
+  packet.buttons = 0; // por enquanto, nenhum botão extra sendo enviado como canal
+
   esp_now_send(broadcastAddress, (uint8_t *)&packet, sizeof(packet));
+
+  // Envia os dados via Serial (USB) de forma estruturada para o PC no prefixo RC:
+  // Formato: RC:<versao>,<num_canais>,<ch1>,<ch2>,<ch3>,<ch4>,<buttons_bitmask>
+  Serial.print("RC:");
+  Serial.print(packet.version);
+  Serial.print(",");
+  Serial.print(packet.channel_count);
+  for (int i = 0; i < NUM_CHANNELS; i++) {
+    Serial.print(",");
+    Serial.print(packet.ch[i]);
+  }
+  Serial.print(",");
+  Serial.println(packet.buttons);
 }
 
 // ---------------------- LOOP ----------------------
